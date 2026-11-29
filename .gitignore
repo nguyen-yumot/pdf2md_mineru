@@ -224,8 +224,9 @@ __marimo__/
 # macOS Finder
 .DS_Store
 
-# Input documents dropped at the repo root (downloads/ is already ignored)
+# Input documents dropped at the repo root or in pdf/ (downloads/ is already ignored)
 /*.pdf
+/pdf/
 
 # ----------------------------
 # npm / Node.js
