@@ -1,10 +1,10 @@
 # pdf2md-mineru
 
-Convert PDFs (and other documents) to Markdown using [MinerU](https://github.com/opendatalab/MinerU).
+Convert PDFs (and other documents) to Markdown using [MinerU](https://github.com/opendatalab/MinerU) 4.x.
 
 ## Requirements
 
-- Python >= 3.13
+- Python 3.13 or 3.14 (MinerU 4.x supports 3.11–3.14; this project pins 3.13 in `.python-version`)
 - [uv](https://docs.astral.sh/uv/) for dependency and environment management
 
 ## Quick start
@@ -16,7 +16,7 @@ uv sync                                       # install dependencies into .venv
 uv run main.py downloads/example.pdf
 ```
 
-`uv sync` builds the virtual environment from `pyproject.toml` and `uv.lock`. You can skip it — any `uv run` command syncs first automatically — but running it once up front makes the (sizable) MinerU model download explicit.
+`uv sync` builds the virtual environment from `pyproject.toml` and `uv.lock`. You can skip it — any `uv run` command syncs first automatically — but running it once up front makes the (sizable) install explicit.
 
 ## Setup on a new computer
 
@@ -24,82 +24,164 @@ uv run main.py downloads/example.pdf
 brew install uv                  # or: curl -LsSf https://astral.sh/uv/install.sh | sh
 git clone https://github.com/nguyen-yumot/pdf2md_mineru.git && cd pdf2md_mineru
 uv sync                          # exact environment from uv.lock (Python included)
-uv run main.py some.pdf          # first run downloads ~5 GB of models, then converts
+HF_HUB_DISABLE_XET=1 uv run mineru-models-download --tier standard   # ~2 GB of models, optional
+uv run main.py some.pdf          # downloads any missing models, then converts
 ```
 
 Notes:
 
-- **Models are not in the repo.** MinerU downloads them to `~/.cache/huggingface/` automatically on first conversion (internet required, allow ~20 GB free disk per upstream guidance). To pre-fetch them explicitly: `uv run mineru-models-download`.
-- **Match the memory setting to the machine.** `main.py` defaults `MINERU_VIRTUAL_VRAM_SIZE=16`, sized for a 32 GB Mac. On a 16 GB machine, `export MINERU_VIRTUAL_VRAM_SIZE=8`; with 64 GB or more, try `24`–`32`.
-- **Hardware**: the MLX fast path needs Apple Silicon and macOS ≥ 14. On Intel Macs or Linux, MinerU falls back to transformers/CUDA/CPU automatically — same commands, different speed.
+- **Models are not in the repo.** MinerU 4 keeps them in `~/.mineru/models/` (about 2 GB for the default `standard` tier: ~0.9 GB of layout/OCR/formula/table models plus a 1.2 GB VLM). Missing models are fetched on first use; `mineru-models-download --tier standard` fetches them up front. MinerU 3.x used `~/.cache/huggingface/` instead — 4.x doesn't read it, so you can reclaim that space once no other tool needs it.
+- **Downloads can stall on Hugging Face's Xet backend.** Here the VLM download hung indefinitely in `hf_xet` with no error, which looks exactly like a frozen conversion. `main.py` sets `HF_HUB_DISABLE_XET=1` to use plain HTTPS instead; set it yourself when calling `mineru-models-download` or `mineru-kit` directly, as above. Alternatively, `-s modelscope` downloads from ModelScope.
+- **Hardware**: on Apple Silicon, MinerU runs its small models on MPS (Metal) via PyTorch and the VLM on llama.cpp with Metal, both picked automatically. Intel Macs and Linux use the same commands with different engines (CPU/ONNX, or CUDA with vLLM). `uv run mineru-kit hardware detect` shows what was picked (its output is in Chinese regardless of locale: 推荐启动上限 = recommended tier ceiling, 实际设备 = device in use).
+- **Don't move the project directory.** A virtualenv is not relocatable: every script in `.venv/bin` hardcodes the interpreter path, so moving the checkout breaks `uv run` with a confusing `No such file or directory`. `uv sync` won't notice — it only compares packages against the lock. Rebuild with `uv sync --reinstall`.
 
 ## Converting documents
 
-`main.py` is a thin wrapper around the `mineru` CLI with Mac-friendly defaults (see [Performance on Mac](#performance-on-mac)):
+`main.py` is a thin wrapper around `mineru-kit parse` that writes one folder per document (see [Output](#output)):
 
 ```bash
 uv run main.py downloads/example.pdf                  # output to downloads/mineru/
 uv run main.py downloads/example.pdf -o output/       # custom output dir
-uv run main.py scans/ -l japan                        # batch a directory, Japanese OCR
-uv run main.py downloads/example.pdf -b pipeline      # extra args pass through to mineru
+uv run main.py downloads/example.pdf -p 1-5           # first five pages only
+uv run main.py downloads/example.pdf --tier flash     # near-instant, no models (see Tiers)
+uv run main.py a.pdf b.docx slides.pptx               # several inputs at once
 ```
 
-Input may be a pdf, image, `docx`/`pptx`/`xlsx` file, or a directory to batch-convert everything inside it. You can also call `uv run mineru -p <input> -o <output>` directly — `main.py` just adds the defaults below.
+Inputs may be files or directories, and you can pass several. You can also call `uv run mineru-kit parse <input> -o <output>` directly — `main.py` adds the folder output and the download fix above.
+
+Flags that `main.py` doesn't know are passed through to `mineru-kit parse` verbatim, and since `main.py` can't know how many values each takes, **unknown flags must come after the inputs**. `main.py`'s own flags (`-o`, `-p`, `--tier`, `--ocr-mode`, `-f`) can go anywhere.
+
+### Converting a whole folder
+
+Point the input at a directory and every supported file inside it is converted in one run:
+
+```bash
+uv run main.py papers/                                # whole folder -> downloads/mineru/
+uv run main.py papers/ -o output/                     # whole folder, custom output dir
+uv run main.py papers/ --tier flash                   # near-instant, text layer only (see Tiers)
+uv run main.py papers/ -p 1-5                         # whole folder, first 5 pages each
+```
+
+Each document gets its own subdirectory named after it, so a folder of three papers yields:
+
+```
+downloads/mineru/
+├── paper_a/paper_a.md
+├── paper_b/paper_b.md
+└── paper_c/paper_c.md
+```
+
+Things to know about folder mode:
+
+- **It is not recursive.** Only files directly inside the folder are picked up; documents in subfolders are ignored. Flatten first, or loop: `for d in papers/*/; do uv run main.py "$d"; done`.
+- **Unsupported files are skipped silently**, so a folder mixing PDFs with `.txt` or `.zip` is fine. Plain-text formats (`.txt`, `.md`, `.tex`, …) are deliberately not parsed.
+- **Page ranges apply to every document.** `-p 1-5` means "first 5 pages of each", not a range across the batch.
+- **A bad file usually doesn't stop the batch.** Per-file errors are logged and skipped, and MinerU prints a `succeeded=… failed=…` summary at the end (environment-level errors, such as a missing model, abort it). Either way, `main.py` unpacks every document that finished.
+
+Files are processed in alphabetical order.
+
+### Tiers
+
+MinerU 4 replaced 3.x's backends (`-b hybrid-engine` / `-b pipeline`) with four **tiers**. They apply to PDFs and images; Office, HTML, EPUB and CSV files are always parsed natively at `flash`.
+
+| | `flash` | `basic` | `standard` (default) | `advanced` |
+| --- | --- | --- | --- | --- |
+| How it reads a page | PDF text layer and structure only, no models | layout, OCR, formula and table models | as `basic`, then the 1.2B MinerU2.5-Pro VLM re-reads tables, formulas and figures | the VLM reads every page end to end (layout and content), and turns charts into data tables |
+| Scanned pages | no text | small OCR model | VLM reads every block | VLM reads every block |
+| Startup¹ | ~1 s | ~4 s | ~5 s | ~5 s |
+| Prose pages¹ | 0.13 s/page | 1.6 s/page | 1.6 s/page — same output as `basic` | 9.1 s/page |
+| Table-heavy pages² | — | 3.4 s/page, tables garbled | **2.0 s/page, tables correct** | not measured |
+
+¹ Measured on this repo's M1 Max with models already on disk: pages 1–10 of a 24-page journal article (prose, figures, no tables or formulas). Startup is wall time minus MinerU's logged inference time; the very first run after a reboot adds several seconds to load the VLM from disk.
+² Pages 15–20 of a 33-page survey paper: six pages of statistical tables. `basic` misaligned one table's cells and dropped its first column header; `standard` rebuilt both, and wrote cleaner inline LaTeX (`$\mathrm{f}^2$` instead of `$f ^ { 2 }$`).
+
+What this means in practice:
+
+- **`standard` costs nothing extra on prose.** On digital-born pages it takes text from the PDF's text layer and only hands tables, formulas and figures to the VLM — so plain pages come out identical to `basic`, at the same speed, while table and formula pages come out better and (on this Mac) faster. There is little reason to drop to `basic` for digital-born PDFs.
+- **`advanced` is ~6× slower and not strictly better.** It got the reading order of a title page right where the others didn't (affiliations, abstract before the publication dates) and extracted chart data, but at 9 s/page it suits a few important documents, not a folder.
+- **`flash` is near-instant but text-layer only**: no OCR, so scanned pages come out empty, and tables/formulas are only as good as the PDF's own structure. Good for a quick first pass or for indexing.
+
+Upstream's [tiers guide](https://github.com/opendatalab/MinerU/discussions/5709) covers the quality trade-offs in more depth.
 
 ### Output
 
-MinerU writes results to `<output>/<filename>/<backend>/`, for example:
+`main.py` writes each document to `<output>/<name>/`, for example:
 
 ```
-downloads/mineru/example/hybrid_auto/
+downloads/mineru/example/
 ├── example.md                 # the Markdown output
 ├── images/                    # extracted figures, referenced by the Markdown
-├── example_layout.pdf         # layout-annotated source for inspection
-└── example_content_list.json  # structured content (text, tables, formulas)
+├── middle_json.json           # MinerU's full document model (pages, blocks, positions)
+└── structured_content.json    # structured content (text, tables, formulas)
 ```
+
+Re-running a document overwrites its folder (stale figures in `images/` are removed). Results from MinerU 3.x, in `<name>/hybrid_auto/` or `<name>/auto/`, are left alone.
+
+Other layouts, via `-f`:
+
+| `-f` | Result |
+| --- | --- |
+| `folder` (default) | the layout above |
+| `markdown` | a single `<output>/<name>.md` with every image inlined as base64 — self-contained, but large |
+| `zip` | `<output>/<name>.zip` holding the folder contents, with the Markdown named `markdown.md` |
+| `middle_json` | `<output>/<name>.json` only |
 
 ### Common options
 
 | Flag | Description |
 | --- | --- |
-| `-p, --path` | Input file or directory (pdf, image, docx, pptx, xlsx) — required |
-| `-o, --output` | Output directory — required |
-| `-m, --method` | `auto` (default), `txt`, or `ocr` |
-| `-l, --lang` | OCR language hint, e.g. `en`, `ch`, `japan` (default `ch`) |
-| `-s, --start` / `-e, --end` | Start/end page (0-indexed) |
-| `-f, --formula` | Enable formula parsing (default `True`) |
-| `-t, --table` | Enable table parsing (default `True`) |
+| `inputs` | One or more files or directories (pdf, images, docx, pptx, xlsx, doc, ppt, xls, rtf, odt, epub, html, csv, …) — required |
+| `-o, --output` | Output directory (default `downloads/mineru`) |
+| `--tier` | `flash`, `basic`, `standard` (default), or `advanced` |
+| `-p, --pages` | PDF pages, **1-based**: `1-5,8`, `r3-r1` (the last three), or `all` (default) |
+| `--ocr-mode` | `auto` (default), `txt` (always use the text layer), or `ocr` (always OCR) |
+| `-f, --format` | `folder` (default), `markdown`, `zip`, or `middle_json` — see [Output](#output) |
+| `--disable-image-analysis` | Skip analysis of figures (passed through) |
+| `-v, --verbose` | Verbose output (passed through) |
 
-Run `uv run mineru --help` for the full list.
+Run `uv run main.py --help` for `main.py`'s flags and `uv run mineru-kit parse --help` for MinerU's. `mineru-kit parse` also has `--remote`/`--remote-url`, which **upload the document** to mineru.net or another server; nothing leaves the machine unless you pass one.
 
 ## Performance on Mac
 
-On Apple Silicon, MinerU already auto-detects the best compute paths — no configuration needed for quality:
+On Apple Silicon, MinerU 4 auto-detects the best compute paths. There's nothing to configure:
 
-- **Device**: MPS (Metal) is selected automatically by PyTorch.
-- **VLM engine**: the default `hybrid-auto-engine` backend resolves to **MLX** (`mlx-vlm`) on Apple Silicon, the highest-quality option.
+- **Device**: small models (layout, OCR, formulas, tables) run on MPS (Metal) via PyTorch.
+- **VLM engine**: `standard` and `advanced` run the VLM on **llama.cpp** with Metal. (MinerU 3.x used MLX. 4.x can still use it if you install `mlx-vlm>=0.7,<0.8` and set the engine to `mlx`, but llama.cpp is the default and needs nothing extra.)
 
-There is one gap: MinerU's VRAM auto-detection has no MPS branch, so on Mac it assumes **1 GB** and runs with the smallest batch sizes (`batch_ratio = 1`). `main.py` fixes this by defaulting `MINERU_VIRTUAL_VRAM_SIZE=16`, which yields `batch_ratio = 8` on a 32 GB machine while leaving headroom for the MLX model and macOS.
-
-Tune via environment variables (exports override `main.py`'s defaults):
-
-```bash
-export MINERU_VIRTUAL_VRAM_SIZE=24   # faster; use when not multitasking
-export MINERU_VIRTUAL_VRAM_SIZE=12   # safer; heavy multitasking or less RAM
-export MINERU_HYBRID_BATCH_RATIO=8   # or set the batch ratio directly
-```
+**`MINERU_VIRTUAL_VRAM_SIZE` no longer matters on a Mac.** MinerU 3.x sized its batches from it, so the old `main.py` set it to 16. In 4.x the small-model batch ratio is fixed, and the variable only affects the `transformers`, vLLM and LMDeploy VLM engines, none of which run here by default. Leftover exports are harmless.
 
 Other knobs:
 
-- **Language**: `main.py` defaults the OCR hint to `en` (MinerU's own default is `ch`). Pass `-l japan` for Japanese documents — the `en` model is Latin-only and cannot read kana/kanji, while `japan` covers both Japanese and English text.
-- **VLM OCR for Japanese scans**: in the hybrid backend, scanned pages are OCR'd by the VLM only when the language is `ch` or `en`; with `-l japan` MinerU falls back to the classic OCR model. Since the VLM is multilingual, forcing it on can improve quality for scanned Japanese documents:
+- **Language**: there is no `-l` flag any more, and no language setting to replace it. Digital-born pages take their text from the PDF's text layer, so their language doesn't matter. For scans, the VLM (`standard`/`advanced`) or the bundled OCR model (`basic`) reads the language on its own. This repo has only tested English documents on 4.x, so check a few pages of a scanned Japanese or Korean document before converting a large batch.
+- **OCR for scans**: with `--ocr-mode auto`, MinerU decides from the page content — pages without a text layer are OCR'd. Force OCR for a PDF with a broken or garbled text layer with `--ocr-mode ocr`; `--ocr-mode txt` always uses the text layer.
+- **Speed over quality**: `--tier flash` skips models entirely. `--tier basic` skips the VLM, but on digital-born PDFs that rarely saves time (see [Tiers](#tiers)).
+
+### Large documents (books, long reports)
+
+- **There is no result timeout any more.** MinerU 3.x's CLI gave up after `MINERU_TASK_RESULT_TIMEOUT_SECONDS` (one hour); `mineru-kit parse` runs in-process and simply runs until it finishes.
+- **Convert only the pages you need.** Page ranges are 1-based and can list several spans, and tables-heavy appendices are often better skipped or converted at a lower tier:
 
   ```bash
-  MINERU_FORCE_VLM_OCR_ENABLE=1 uv run main.py scan.pdf -l japan
+  uv run main.py book.pdf -p 1-833                      # main text only
+  uv run main.py book.pdf -p 834-all --tier basic       # appendix, cheaper tier
   ```
 
-  Experimental — compare the output against a normal run before adopting it. Irrelevant for digital-born PDFs with a text layer.
-- **Speed over quality**: `-b pipeline` uses the classic CV pipeline — faster and CPU-capable, but less accurate than the default hybrid backend (~85+ vs ~95+ on OmniDocBench, per upstream).
+- **Budget for it.** At the per-page costs above, a 900-page book takes roughly 25–30 minutes at `standard` (more if it is scanned or table-dense) and over two hours at `advanced`. MinerU 3.x's figures in this repo's history (8.6 s/page hybrid, 4.3 s/page pipeline) were measured on a formula-dense textbook, so they aren't directly comparable.
+
+## Upgrading from MinerU 3.x
+
+MinerU 4.0 rewrote the CLI. The old `mineru -p <input> -o <dir>` form no longer exists — `mineru` is now a document-library client (`mineru parse`, `mineru search`, …, defaulting to the first 10 pages), and stateless batch conversion moved to `mineru-kit parse`, which `main.py` wraps. Mapping of the old flags:
+
+| MinerU 3.x / old `main.py` | MinerU 4.x / this `main.py` |
+| --- | --- |
+| `-b hybrid-engine` (default) | `--tier standard` (default) |
+| `-b pipeline` | `--tier basic` (closest match), or `--tier flash` for speed |
+| `-s 0 -e 4` (0-based, inclusive) | `-p 1-5` (1-based) |
+| `-m auto` / `txt` / `ocr` | `--ocr-mode auto` / `txt` / `ocr` |
+| `-l korean` etc. | removed — the VLM is multilingual |
+| `-t false` (no tables) | removed |
+| `MINERU_VIRTUAL_VRAM_SIZE=16` | not needed on Mac |
+| `<out>/<name>/hybrid_auto/<name>.md` | `<out>/<name>/<name>.md` |
 
 ## Updating dependencies
 
@@ -110,12 +192,14 @@ uv lock --upgrade   # re-resolve uv.lock
 uv sync             # install the updates
 ```
 
-To upgrade only MinerU, use `uv lock --upgrade-package mineru` instead. Confirm the result with `uv run mineru --version`.
+To upgrade only MinerU, use `uv lock --upgrade-package mineru` instead. Confirm the result with `uv run mineru version`. A new MinerU major version can change the CLI again (as 3 → 4 did), so `pyproject.toml` sets a floor but you should re-test `main.py` after a major upgrade.
+
+To move to a newer Python patch release, `uv python install 3.13` then `uv sync --python 3.13` rebuilds `.venv` on it.
 
 ## Project layout
 
 ```
-main.py          Converter entry point (mineru CLI wrapper with Mac defaults)
+main.py          Converter entry point (mineru-kit parse wrapper: folder output, download fix)
 pyproject.toml   Project metadata and dependencies (mineru[all])
 uv.lock          Pinned dependency versions
 downloads/       Input documents and MinerU output

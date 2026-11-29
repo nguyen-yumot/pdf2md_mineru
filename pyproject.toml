@@ -1,9 +1,12 @@
 [project]
 name = "pdf2md-mineru"
 version = "0.1.0"
-description = "Add your description here"
+description = "Convert PDFs and Office documents to Markdown with MinerU, tuned for Apple Silicon Macs"
 readme = "README.md"
-requires-python = ">=3.13"
+# MinerU 4.x supports Python 3.11-3.14.
+requires-python = ">=3.13,<3.15"
 dependencies = [
-    "mineru[all]>=3.1.11",
+    # 4.x replaced the 3.x CLI (`mineru -p/-o/-b/-l`) with `mineru-kit parse`
+    # and parse tiers; main.py and the README target that interface.
+    "mineru[all]>=4.2.3",
 ]
