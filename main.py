@@ -62,6 +62,10 @@ def load_dotenv(path: Path, keys: tuple[str, ...]) -> None:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
         return
+    except (OSError, UnicodeDecodeError) as e:
+        # The token is optional: an unreadable .env must not stop a conversion.
+        print(f"warning: not reading {path}: {e}", file=sys.stderr)
+        return
     for line in lines:
         line = line.strip()
         if line.startswith("export "):

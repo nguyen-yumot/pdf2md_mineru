@@ -51,9 +51,9 @@ uv run main.py downloads/example.pdf --tier flash     # near-instant, no models 
 uv run main.py a.pdf b.docx slides.pptx               # several inputs at once
 ```
 
-Inputs may be files or directories, and you can pass several. You can also call `uv run mineru-kit parse <input> -o <output>` directly — `main.py` adds the folder output, the download fix and the `.env` token above.
+Inputs may be files or directories, and you can pass several. You can also call `uv run mineru-kit parse <input> -o <output>` directly — `main.py` adds the folder output, the download and model-loading fixes and the `.env` token above, and runs `--tier advanced` on MLX (see [Performance on Mac](#performance-on-mac)).
 
-Flags that `main.py` doesn't know are passed through to `mineru-kit parse` verbatim, and since `main.py` can't know how many values each takes, **unknown flags must come after the inputs**. `main.py`'s own flags (`-o`, `-p`, `--tier`, `--ocr-mode`, `-f`) can go anywhere.
+Flags that `main.py` doesn't know are passed through to `mineru-kit parse` verbatim, and since `main.py` can't know how many values each takes, **unknown flags must come after the inputs**. `main.py`'s own flags (`-o`, `-p`, `--tier`, `--ocr-mode`, `--vlm-engine`, `-f`) can go anywhere.
 
 ### Converting a whole folder
 
@@ -94,16 +94,16 @@ MinerU 4 replaced 3.x's backends (`-b hybrid-engine` / `-b pipeline`) with four 
 | Scanned pages | no text | small OCR model | VLM reads every block | VLM reads every block |
 | Startup¹ | ~1 s | ~4 s | ~5 s | ~5 s |
 | Prose pages¹ | 0.13 s/page | 1.6 s/page | 1.6 s/page — same output as `basic` | 9.1 s/page (llama.cpp³) |
-| Table-heavy pages² | — | 3.4 s/page, tables garbled | **2.0 s/page, tables correct** | 7.3 s/page, tables correct with merged cells (MLX³) |
+| Table-heavy pages² | — | 3.4 s/page, tables garbled | **2.0 s/page**, most tables correct; merged-cell Table 5 garbled | 7.3 s/page, all tables correct, most merged cells kept (MLX³) |
 
 ¹ Measured on this repo's M1 Max with models already on disk: pages 1–10 of a 24-page journal article (prose, figures, no tables or formulas). Startup is wall time minus MinerU's logged inference time; the very first run after a reboot adds several seconds to load the VLM from disk.
-² Pages 15–20 of a 33-page survey paper: six pages of statistical tables. `basic` misaligned one table's cells and dropped its first column header; `standard` rebuilt both, and wrote cleaner inline LaTeX (`$\mathrm{f}^2$` instead of `$f ^ { 2 }$`).
+² Pages 15–20 of a 33-page survey paper: six pages of statistical tables. `basic` misaligned one table's cells and dropped its first column header; `standard` rebuilt both, and wrote cleaner inline LaTeX (`$\mathrm{f}^2$` instead of `$f ^ { 2 }$`). It still garbled the header of Table 5, a three-page table with merged cells, in two of its parts (`Items C | Reliability ronbach's Alpha`), with either VLM engine. `advanced` got every header and value right, and on MLX also kept the merged cells in two of the three parts.
 ³ `main.py` runs `advanced` on MLX by default. Median of three alternating rounds: 7.3 s/page on MLX vs 8.9 on llama.cpp, with MLX ahead in every round; single runs on other days were slower for both (up to 12.4 vs 15.6), so expect run-to-run variation. The prose figure predates the switch.
 
 What this means in practice:
 
 - **`standard` costs nothing extra on prose.** On digital-born pages it takes text from the PDF's text layer and only hands tables, formulas and figures to the VLM — so plain pages come out identical to `basic`, at the same speed, while table and formula pages come out better and (on this Mac) faster. There is little reason to drop to `basic` for digital-born PDFs.
-- **`advanced` is ~6× slower and not strictly better.** It got the reading order of a title page right where the others didn't (affiliations, abstract before the publication dates) and extracted chart data, but at 9 s/page it suits a few important documents, not a folder.
+- **`advanced` is ~4–6× slower, and better mainly on complex tables.** It rebuilt merged-cell and nested tables that `standard` garbled (see [Performance on Mac](#performance-on-mac)), got the reading order of a title page right where the others didn't (affiliations, abstract before the publication dates) and extracted chart data. It is not better everywhere: it turned typographic dashes and minus signs into hyphens. At 7–9 s/page it suits important documents rather than whole folders.
 - **`flash` is near-instant but text-layer only**: no OCR, so scanned pages come out empty, and tables/formulas are only as good as the PDF's own structure. Good for a quick first pass or for indexing.
 
 Upstream's [tiers guide](https://github.com/opendatalab/MinerU/discussions/5709) covers the quality trade-offs in more depth.
@@ -153,7 +153,7 @@ On Apple Silicon, MinerU 4 auto-detects the best compute paths. There's nothing 
 
 - **Device**: small models (layout, OCR, formulas, tables) run on MPS (Metal) via PyTorch.
 - **VLM engine**: both engines run the same model, MinerU2.5-Pro-2605-1.2B. **llama.cpp** runs an 8-bit GGUF copy (1.2 GB) and is what `standard` uses. **MLX** runs the full-precision weights (2.2 GB) and is what `main.py` uses for `advanced`; `--vlm-engine` overrides either choice, as does an exported `MINERU_MODEL_VLM_ENGINE` when the flag is absent. Compared on 16 table- and formula-heavy pages from `pdf/`:
-  - **`standard`: a tie.** Output was identical or differed by a few formatting details (curly vs straight quotes, `$(N = 5000)$` vs `(N = 5000)`), and llama.cpp was ~8% faster. MLX did garble one significance footnote (`*** p < 0.001; …` became `$p < {0.001}; *  * p…$`), which llama.cpp read correctly.
+  - **`standard`: a tie.** Output was identical or differed by a few formatting details (curly vs straight quotes, `$(N = 5000)$` vs `(N = 5000)`), and speed was level over three alternating rounds. MLX did garble one significance footnote (`*** p < 0.001; …` became `$p < {0.001}; *  * p…$`), which llama.cpp read correctly.
   - **`advanced`: MLX is better.** It kept merged table cells as `rowspan`/`colspan`, where llama.cpp flattened them into rows of empty cells. Speed, median of three alternating rounds: MLX was ~18% faster on one paper's table pages (49 s vs 60 s, ahead in every round) and level on another's (54 s vs 52 s); single runs vary, and one earlier run had llama.cpp ahead. On one path diagram MinerU's built-in llama.cpp engine looped every time, writing 198 lines of repeated nodes into the chart's Mermaid block (43 s for that page, vs 8 s on MLX). Neither engine reconstructed that diagram's arrows correctly, but the figure image is kept in the output either way.
   - **Precision isn't the reason.** llama.cpp at 16-bit (`mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF` F16, checked bit-identical to the official weights, run through `mineru-kit vlm-server --engine llama-cpp -m … --mmproj …`) gave the same results as 8-bit apart from a few cosmetic lines, at the same speed. It still flattened merged cells and still read the footnote correctly. The loop didn't occur through the server at either precision, so it comes from MinerU's built-in engine.
   - MLX comes from `mlx-vlm`, which MinerU 4.2.3 only accepts at 0.7.x.
@@ -202,7 +202,7 @@ uv lock --upgrade   # re-resolve uv.lock
 uv sync             # install the updates
 ```
 
-**The lock is macOS-only.** `pyproject.toml` sets `environments = ["sys_platform == 'darwin'"]` under `[tool.uv]`. On Linux and Windows, `mineru[all]` pulls in vLLM and LMDeploy, which pin torch 2.10, and while the lock covered those platforms uv held the Mac to the same version: torch 2.10 instead of 2.15, and likewise older torchvision, numpy, pandas, ml-dtypes and setuptools (November 2026). Locking just macOS lets them reach their newest releases, with byte-identical Markdown at the same speed in testing, and cuts `uv.lock` from 270 packages to 126. To run the project on Linux or Windows, delete that setting and run `uv lock`.
+**The lock is macOS-only.** `pyproject.toml` sets `environments = ["sys_platform == 'darwin'"]` under `[tool.uv]`. On Linux and Windows, `mineru[all]` pulls in vLLM and LMDeploy, which pin torch 2.10, and while the lock covered those platforms uv held the Mac to the same version: torch 2.10 instead of 2.15, and likewise older torchvision, numpy, pandas, ml-dtypes and setuptools (November 2026). Locking just macOS lets them reach their newest releases, with byte-identical Markdown at the same speed in testing, and cuts `uv.lock` from 270 packages to 126 (142 with `mlx-vlm`, added afterwards). To run the project on Linux or Windows, delete that setting and run `uv lock`.
 
 The rest of `uv tree --outdated` is capped by MinerU's or gradio's own bounds (`openai<3`, `docvortex<0.7`, `tomlkit<0.15`, `safehttpx<0.2`; `mlx-vlm<0.8` because MinerU checks its version at runtime) and moves only when they do.
 
@@ -213,7 +213,7 @@ To move to a newer Python patch release, `uv python install 3.13` then `uv sync 
 ## Project layout
 
 ```
-main.py          Converter entry point (mineru-kit parse wrapper: folder output, download fix, HF_TOKEN from .env)
+main.py          Converter entry point (mineru-kit parse wrapper: folder output, download and loading fixes, HF_TOKEN from .env, MLX for advanced)
 pyproject.toml   Project metadata and dependencies (mineru[all], macOS-only lock)
 uv.lock          Pinned dependency versions
 downloads/       Input documents and MinerU output
