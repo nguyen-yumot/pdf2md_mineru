@@ -20,9 +20,30 @@ ENV_DEFAULTS = {
     # MinerU's VLM model here (huggingface_hub 2.5 / hf_xet 1.8); plain HTTPS
     # downloads of the same files work. Only affects model downloads.
     "HF_HUB_DISABLE_XET": "1",
+    # transformers 5.x loads weights on a thread pool, and about one run in
+    # ten deadlocked there with no error and 0% CPU: worker threads inside
+    # safetensors 0.8's lazy init, one waiting for the GIL while another held
+    # it waiting for the init. Seen with torch 2.10 and 2.15 alike. Loading
+    # sequentially avoids it, and MinerU's models load in under a second.
+    "HF_DEACTIVATE_ASYNC_LOAD": "1",
 }
 
+# Read from the .env next to this file, again without overriding exported
+# vars. MinerU's model downloader passes no token, so huggingface_hub only
+# authenticates (higher rate limits) if HF_TOKEN is in the environment. Only
+# these keys: that .env also holds API keys and library paths for other
+# tools, which have no business in MinerU's environment.
+DOTENV_KEYS = ("HF_TOKEN",)
+
 TIERS = ("flash", "basic", "standard", "advanced")
+# MinerU2.5-Pro runtimes. llama-cpp (MinerU's Mac default) runs an 8-bit GGUF;
+# mlx runs the full-precision weights. Compared here on 16 table/formula
+# pages: tied at standard, but at advanced llama-cpp flattened merged table
+# cells and looped on a path diagram (198 junk lines, 43 s for one page)
+# where mlx kept rowspan/colspan and stayed clean (8 s). On other pages,
+# over three rounds, mlx was ~18% faster on one paper and level on another.
+VLM_ENGINES = ("llama-cpp", "mlx")
+DEFAULT_ADVANCED_ENGINE = "mlx"
 # "folder" is this wrapper's own format: mineru-kit's zip, unpacked.
 FORMATS = ("folder", "markdown", "middle_json", "zip")
 
@@ -33,6 +54,29 @@ def find_mineru_kit() -> str | None:
     if venv_cli.is_file():
         return str(venv_cli)
     return shutil.which("mineru-kit")
+
+
+def load_dotenv(path: Path, keys: tuple[str, ...]) -> None:
+    """Copy `keys` from a KEY=value file into os.environ, unless already set."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.strip()
+        if line.startswith("export "):
+            line = line.removeprefix("export ").lstrip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or key not in keys:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        else:
+            value = value.split(" #", 1)[0].rstrip()
+        if value:
+            os.environ.setdefault(key, value)
 
 
 def zip_state(output: Path) -> dict[Path, int]:
@@ -73,6 +117,11 @@ def main() -> int:
     parser.add_argument("-p", "--pages", help="PDF pages, 1-based: '1-5,8', 'r3-r1' (from the end), 'all' (default: all)")
     parser.add_argument("--ocr-mode", choices=("auto", "txt", "ocr"), help="force OCR or text-layer extraction (default: auto)")
     parser.add_argument(
+        "--vlm-engine", choices=VLM_ENGINES,
+        help="runtime for the standard/advanced tiers' VLM: llama-cpp (8-bit) or mlx "
+        f"(full precision) (default: {DEFAULT_ADVANCED_ENGINE} for --tier advanced, else llama-cpp)",
+    )
+    parser.add_argument(
         "-f", "--format", choices=FORMATS, default="folder",
         help="folder: <name>/<name>.md + images/ (default); markdown: one .md with "
         "inline base64 images; middle_json or zip: mineru-kit's raw outputs",
@@ -97,6 +146,12 @@ def main() -> int:
 
     for key, value in ENV_DEFAULTS.items():
         os.environ.setdefault(key, value)
+    load_dotenv(Path(__file__).resolve().parent / ".env", DOTENV_KEYS)
+    # The flag wins; otherwise an exported MINERU_MODEL_VLM_ENGINE does.
+    if args.vlm_engine:
+        os.environ["MINERU_MODEL_VLM_ENGINE"] = args.vlm_engine
+    elif args.tier == "advanced":
+        os.environ.setdefault("MINERU_MODEL_VLM_ENGINE", DEFAULT_ADVANCED_ENGINE)
 
     output = Path(args.output).expanduser()
     # An existing directory makes mineru-kit write <output>/<name>.<ext> even

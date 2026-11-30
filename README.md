@@ -4,6 +4,7 @@ Convert PDFs (and other documents) to Markdown using [MinerU](https://github.com
 
 ## Requirements
 
+- macOS, ideally on Apple Silicon: `uv.lock` covers macOS only (see [Updating dependencies](#updating-dependencies))
 - Python 3.13 or 3.14 (MinerU 4.x supports 3.11–3.14; this project pins 3.13 in `.python-version`)
 - [uv](https://docs.astral.sh/uv/) for dependency and environment management
 
@@ -25,14 +26,17 @@ brew install uv                  # or: curl -LsSf https://astral.sh/uv/install.s
 git clone https://github.com/nguyen-yumot/pdf2md_mineru.git && cd pdf2md_mineru
 uv sync                          # exact environment from uv.lock (Python included)
 HF_HUB_DISABLE_XET=1 uv run mineru-models-download --tier standard   # ~2 GB of models, optional
+HF_HUB_DISABLE_XET=1 uv run mineru-models-download MinerU2.5-Pro-2605-1.2B   # +2.2 GB for --tier advanced, optional
 uv run main.py some.pdf          # downloads any missing models, then converts
 ```
 
 Notes:
 
-- **Models are not in the repo.** MinerU 4 keeps them in `~/.mineru/models/` (about 2 GB for the default `standard` tier: ~0.9 GB of layout/OCR/formula/table models plus a 1.2 GB VLM). Missing models are fetched on first use; `mineru-models-download --tier standard` fetches them up front. MinerU 3.x used `~/.cache/huggingface/` instead — 4.x doesn't read it, so you can reclaim that space once no other tool needs it.
+- **Models are not in the repo.** MinerU 4 keeps them in `~/.mineru/models/` (about 2 GB for the default `standard` tier: ~0.9 GB of layout/OCR/formula/table models plus a 1.2 GB VLM). `--tier advanced` adds a 2.2 GB full-precision copy of the VLM for MLX (see [Performance on Mac](#performance-on-mac)). Missing models are fetched on first use; the `mineru-models-download` lines above fetch them up front. MinerU 3.x used `~/.cache/huggingface/` instead — 4.x doesn't read it, so you can reclaim that space once no other tool needs it.
 - **Downloads can stall on Hugging Face's Xet backend.** Here the VLM download hung indefinitely in `hf_xet` with no error, which looks exactly like a frozen conversion. `main.py` sets `HF_HUB_DISABLE_XET=1` to use plain HTTPS instead; set it yourself when calling `mineru-models-download` or `mineru-kit` directly, as above. Alternatively, `-s modelscope` downloads from ModelScope.
-- **Hardware**: on Apple Silicon, MinerU runs its small models on MPS (Metal) via PyTorch and the VLM on llama.cpp with Metal, both picked automatically. Intel Macs and Linux use the same commands with different engines (CPU/ONNX, or CUDA with vLLM). `uv run mineru-kit hardware detect` shows what was picked (its output is in Chinese regardless of locale: 推荐启动上限 = recommended tier ceiling, 实际设备 = device in use).
+- **Model loading can deadlock.** About one run in ten froze while loading models, with no error and 0% CPU, until killed. transformers 5.x loads weights on a thread pool, and safetensors 0.8 can deadlock under it (threads stuck in its lazy init, one waiting for the GIL that another holds). `main.py` sets `HF_DEACTIVATE_ASYNC_LOAD=1` to load sequentially, which costs nothing noticeable with MinerU's small models; set it yourself when calling `mineru-kit` directly.
+- **Hugging Face token (optional).** The models are public, but anonymous downloads get lower rate limits. `main.py` reads `HF_TOKEN` from a `.env` file next to it, so a line `HF_TOKEN=hf_...` there is enough. It reads only that key, leaving any other keys in `.env` out of MinerU's environment, and an exported `HF_TOKEN` takes precedence. `mineru-models-download` and `mineru-kit` don't read `.env`: for those, export `HF_TOKEN`, or run `uv run hf auth login` once to save the token where every Hugging Face tool finds it. `.env` is git-ignored.
+- **Hardware**: on Apple Silicon, MinerU runs its small models on MPS (Metal) via PyTorch and the VLM on llama.cpp with Metal, both picked automatically; `main.py --tier advanced` switches the VLM to MLX (see [Performance on Mac](#performance-on-mac)). Intel Macs would get CPU/ONNX engines instead (untested here); Linux and Windows need a relock (see [Updating dependencies](#updating-dependencies)). `uv run mineru-kit hardware detect` shows what was picked (its output is in Chinese regardless of locale: 推荐启动上限 = recommended tier ceiling, 实际设备 = device in use).
 - **Don't move the project directory.** A virtualenv is not relocatable: every script in `.venv/bin` hardcodes the interpreter path, so moving the checkout breaks `uv run` with a confusing `No such file or directory`. `uv sync` won't notice — it only compares packages against the lock. Rebuild with `uv sync --reinstall`.
 
 ## Converting documents
@@ -47,7 +51,7 @@ uv run main.py downloads/example.pdf --tier flash     # near-instant, no models 
 uv run main.py a.pdf b.docx slides.pptx               # several inputs at once
 ```
 
-Inputs may be files or directories, and you can pass several. You can also call `uv run mineru-kit parse <input> -o <output>` directly — `main.py` adds the folder output and the download fix above.
+Inputs may be files or directories, and you can pass several. You can also call `uv run mineru-kit parse <input> -o <output>` directly — `main.py` adds the folder output, the download fix and the `.env` token above.
 
 Flags that `main.py` doesn't know are passed through to `mineru-kit parse` verbatim, and since `main.py` can't know how many values each takes, **unknown flags must come after the inputs**. `main.py`'s own flags (`-o`, `-p`, `--tier`, `--ocr-mode`, `-f`) can go anywhere.
 
@@ -89,11 +93,12 @@ MinerU 4 replaced 3.x's backends (`-b hybrid-engine` / `-b pipeline`) with four 
 | How it reads a page | PDF text layer and structure only, no models | layout, OCR, formula and table models | as `basic`, then the 1.2B MinerU2.5-Pro VLM re-reads tables, formulas and figures | the VLM reads every page end to end (layout and content), and turns charts into data tables |
 | Scanned pages | no text | small OCR model | VLM reads every block | VLM reads every block |
 | Startup¹ | ~1 s | ~4 s | ~5 s | ~5 s |
-| Prose pages¹ | 0.13 s/page | 1.6 s/page | 1.6 s/page — same output as `basic` | 9.1 s/page |
-| Table-heavy pages² | — | 3.4 s/page, tables garbled | **2.0 s/page, tables correct** | not measured |
+| Prose pages¹ | 0.13 s/page | 1.6 s/page | 1.6 s/page — same output as `basic` | 9.1 s/page (llama.cpp³) |
+| Table-heavy pages² | — | 3.4 s/page, tables garbled | **2.0 s/page, tables correct** | 7.3 s/page, tables correct with merged cells (MLX³) |
 
 ¹ Measured on this repo's M1 Max with models already on disk: pages 1–10 of a 24-page journal article (prose, figures, no tables or formulas). Startup is wall time minus MinerU's logged inference time; the very first run after a reboot adds several seconds to load the VLM from disk.
 ² Pages 15–20 of a 33-page survey paper: six pages of statistical tables. `basic` misaligned one table's cells and dropped its first column header; `standard` rebuilt both, and wrote cleaner inline LaTeX (`$\mathrm{f}^2$` instead of `$f ^ { 2 }$`).
+³ `main.py` runs `advanced` on MLX by default. Median of three alternating rounds: 7.3 s/page on MLX vs 8.9 on llama.cpp, with MLX ahead in every round; single runs on other days were slower for both (up to 12.4 vs 15.6), so expect run-to-run variation. The prose figure predates the switch.
 
 What this means in practice:
 
@@ -135,6 +140,7 @@ Other layouts, via `-f`:
 | `--tier` | `flash`, `basic`, `standard` (default), or `advanced` |
 | `-p, --pages` | PDF pages, **1-based**: `1-5,8`, `r3-r1` (the last three), or `all` (default) |
 | `--ocr-mode` | `auto` (default), `txt` (always use the text layer), or `ocr` (always OCR) |
+| `--vlm-engine` | `llama-cpp` or `mlx` — the VLM runtime for `standard`/`advanced` (default: `mlx` for `advanced`, `llama-cpp` otherwise; see [Performance on Mac](#performance-on-mac)) |
 | `-f, --format` | `folder` (default), `markdown`, `zip`, or `middle_json` — see [Output](#output) |
 | `--disable-image-analysis` | Skip analysis of figures (passed through) |
 | `-v, --verbose` | Verbose output (passed through) |
@@ -146,7 +152,11 @@ Run `uv run main.py --help` for `main.py`'s flags and `uv run mineru-kit parse -
 On Apple Silicon, MinerU 4 auto-detects the best compute paths. There's nothing to configure:
 
 - **Device**: small models (layout, OCR, formulas, tables) run on MPS (Metal) via PyTorch.
-- **VLM engine**: `standard` and `advanced` run the VLM on **llama.cpp** with Metal. (MinerU 3.x used MLX. 4.x can still use it if you install `mlx-vlm>=0.7,<0.8` and set the engine to `mlx`, but llama.cpp is the default and needs nothing extra.)
+- **VLM engine**: both engines run the same model, MinerU2.5-Pro-2605-1.2B. **llama.cpp** runs an 8-bit GGUF copy (1.2 GB) and is what `standard` uses. **MLX** runs the full-precision weights (2.2 GB) and is what `main.py` uses for `advanced`; `--vlm-engine` overrides either choice, as does an exported `MINERU_MODEL_VLM_ENGINE` when the flag is absent. Compared on 16 table- and formula-heavy pages from `pdf/`:
+  - **`standard`: a tie.** Output was identical or differed by a few formatting details (curly vs straight quotes, `$(N = 5000)$` vs `(N = 5000)`), and llama.cpp was ~8% faster. MLX did garble one significance footnote (`*** p < 0.001; …` became `$p < {0.001}; *  * p…$`), which llama.cpp read correctly.
+  - **`advanced`: MLX is better.** It kept merged table cells as `rowspan`/`colspan`, where llama.cpp flattened them into rows of empty cells. Speed, median of three alternating rounds: MLX was ~18% faster on one paper's table pages (49 s vs 60 s, ahead in every round) and level on another's (54 s vs 52 s); single runs vary, and one earlier run had llama.cpp ahead. On one path diagram MinerU's built-in llama.cpp engine looped every time, writing 198 lines of repeated nodes into the chart's Mermaid block (43 s for that page, vs 8 s on MLX). Neither engine reconstructed that diagram's arrows correctly, but the figure image is kept in the output either way.
+  - **Precision isn't the reason.** llama.cpp at 16-bit (`mradermacher/MinerU2.5-Pro-2605-1.2B-GGUF` F16, checked bit-identical to the official weights, run through `mineru-kit vlm-server --engine llama-cpp -m … --mmproj …`) gave the same results as 8-bit apart from a few cosmetic lines, at the same speed. It still flattened merged cells and still read the footnote correctly. The loop didn't occur through the server at either precision, so it comes from MinerU's built-in engine.
+  - MLX comes from `mlx-vlm`, which MinerU 4.2.3 only accepts at 0.7.x.
 
 **`MINERU_VIRTUAL_VRAM_SIZE` no longer matters on a Mac.** MinerU 3.x sized its batches from it, so the old `main.py` set it to 16. In 4.x the small-model batch ratio is fixed, and the variable only affects the `transformers`, vLLM and LMDeploy VLM engines, none of which run here by default. Leftover exports are harmless.
 
@@ -192,6 +202,10 @@ uv lock --upgrade   # re-resolve uv.lock
 uv sync             # install the updates
 ```
 
+**The lock is macOS-only.** `pyproject.toml` sets `environments = ["sys_platform == 'darwin'"]` under `[tool.uv]`. On Linux and Windows, `mineru[all]` pulls in vLLM and LMDeploy, which pin torch 2.10, and while the lock covered those platforms uv held the Mac to the same version: torch 2.10 instead of 2.15, and likewise older torchvision, numpy, pandas, ml-dtypes and setuptools (November 2026). Locking just macOS lets them reach their newest releases, with byte-identical Markdown at the same speed in testing, and cuts `uv.lock` from 270 packages to 126. To run the project on Linux or Windows, delete that setting and run `uv lock`.
+
+The rest of `uv tree --outdated` is capped by MinerU's or gradio's own bounds (`openai<3`, `docvortex<0.7`, `tomlkit<0.15`, `safehttpx<0.2`; `mlx-vlm<0.8` because MinerU checks its version at runtime) and moves only when they do.
+
 To upgrade only MinerU, use `uv lock --upgrade-package mineru` instead. Confirm the result with `uv run mineru version`. A new MinerU major version can change the CLI again (as 3 → 4 did), so `pyproject.toml` sets a floor but you should re-test `main.py` after a major upgrade.
 
 To move to a newer Python patch release, `uv python install 3.13` then `uv sync --python 3.13` rebuilds `.venv` on it.
@@ -199,8 +213,8 @@ To move to a newer Python patch release, `uv python install 3.13` then `uv sync 
 ## Project layout
 
 ```
-main.py          Converter entry point (mineru-kit parse wrapper: folder output, download fix)
-pyproject.toml   Project metadata and dependencies (mineru[all])
+main.py          Converter entry point (mineru-kit parse wrapper: folder output, download fix, HF_TOKEN from .env)
+pyproject.toml   Project metadata and dependencies (mineru[all], macOS-only lock)
 uv.lock          Pinned dependency versions
 downloads/       Input documents and MinerU output
 ```
