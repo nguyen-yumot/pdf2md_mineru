@@ -25,6 +25,7 @@ ENV_DEFAULTS = {
     # safetensors 0.8's lazy init, one waiting for the GIL while another held
     # it waiting for the init. Seen with torch 2.10 and 2.15 alike. Loading
     # sequentially avoids it, and MinerU's models load in under a second.
+    # MinerU 4.5.5 added its own fix for this kind of hang; kept as a precaution.
     "HF_DEACTIVATE_ASYNC_LOAD": "1",
 }
 

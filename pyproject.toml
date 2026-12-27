@@ -8,15 +8,16 @@ requires-python = ">=3.13,<3.15"
 dependencies = [
     # 4.x replaced the 3.x CLI (`mineru -p/-o/-b/-l`) with `mineru-kit parse`
     # and parse tiers; main.py and the README target that interface.
-    "mineru[all]>=4.2.3",
+    "mineru[all]>=4.5.6",
     # MLX engine for MinerU2.5-Pro, used by `main.py --tier advanced`. MinerU
-    # 4.2.3 refuses to start it with any version outside 0.7.x.
+    # (4.5.6 included) refuses to start it with any version outside 0.7.x.
     "mlx-vlm>=0.7,<0.8",
 ]
 
 [tool.uv]
-# Lock for macOS only. On Linux and Windows, mineru[all] pulls in vLLM and
-# LMDeploy, which pin torch 2.10, and a cross-platform lock holds the Mac to
-# the same version; locking just macOS lets torch, numpy etc. reach their
-# newest releases. `uv sync` refuses to run on other platforms as a result.
-environments = ["sys_platform == 'darwin'"]
+# Lock for Apple Silicon Macs only. On Linux and Windows, mineru[all] pulls in
+# vLLM and LMDeploy, whose torch pins would hold the Mac back in a
+# cross-platform lock; locking just macOS lets torch, numpy etc. reach their
+# newest releases. Intel Macs are out because docvortex, which MinerU needs,
+# has no wheels for them. `uv sync` refuses to run on other platforms.
+environments = ["sys_platform == 'darwin' and platform_machine == 'arm64'"]
