@@ -43,8 +43,11 @@ TIERS = ("flash", "basic", "standard", "advanced")
 # cells and looped on a path diagram (198 junk lines, 43 s for one page)
 # where mlx kept rowspan/colspan and stayed clean (8 s). On other pages,
 # over three rounds, mlx was ~18% faster on one paper and level on another.
+# At standard, on four scanned pages of a maths-heavy book (MinerU 4.5.6),
+# llama-cpp ended a square root too early where mlx got all 18 equations
+# right, at ~25% more time. So mlx is the default for both tiers.
 VLM_ENGINES = ("llama-cpp", "mlx")
-DEFAULT_ADVANCED_ENGINE = "mlx"
+DEFAULT_VLM_ENGINE = "mlx"
 # "folder" is this wrapper's own format: mineru-kit's zip, unpacked.
 FORMATS = ("folder", "markdown", "middle_json", "zip")
 
@@ -124,7 +127,7 @@ def main() -> int:
     parser.add_argument(
         "--vlm-engine", choices=VLM_ENGINES,
         help="runtime for the standard/advanced tiers' VLM: llama-cpp (8-bit) or mlx "
-        f"(full precision) (default: {DEFAULT_ADVANCED_ENGINE} for --tier advanced, else llama-cpp)",
+        f"(full precision) (default: {DEFAULT_VLM_ENGINE})",
     )
     parser.add_argument(
         "-f", "--format", choices=FORMATS, default="folder",
@@ -155,8 +158,8 @@ def main() -> int:
     # The flag wins; otherwise an exported MINERU_MODEL_VLM_ENGINE does.
     if args.vlm_engine:
         os.environ["MINERU_MODEL_VLM_ENGINE"] = args.vlm_engine
-    elif args.tier == "advanced":
-        os.environ.setdefault("MINERU_MODEL_VLM_ENGINE", DEFAULT_ADVANCED_ENGINE)
+    else:
+        os.environ.setdefault("MINERU_MODEL_VLM_ENGINE", DEFAULT_VLM_ENGINE)
 
     output = Path(args.output).expanduser()
     # An existing directory makes mineru-kit write <output>/<name>.<ext> even
